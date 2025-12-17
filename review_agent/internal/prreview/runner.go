@@ -134,44 +134,91 @@ func (r *Runner) Run() (*Result, error) {
 		analysisPath = path
 	}
 
-	reviewLog, err := r.runSingleReview(scoutBranchID, analysisPath)
+	reviewLogs, err := r.runDiscoveryReviews(scoutBranchID, analysisPath)
 	if err != nil {
 		return nil, err
 	}
-	result.ReviewerLogs = append(result.ReviewerLogs, reviewLog)
+	result.ReviewerLogs = append(result.ReviewerLogs, reviewLogs...)
 
-	if strings.TrimSpace(reviewLog.Report) == "" {
+	candidates := collectDiscoveryCandidates(reviewLogs, maxDiscoveryIssues)
+	if len(candidates) == 0 {
 		result.Status = statusClean
 		result.Summary = "Clean PR: Not found any blocking P0/P1 issues."
 		r.attachBranchRange(result)
 		return result, nil
 	}
 
-	// Check if the report actually describes a real issue
-	hasIssue, err := r.hasRealIssue(reviewLog.Report)
-	if err != nil {
-		return nil, err
+	for _, candidate := range candidates {
+		hasIssue, err := r.hasRealIssue(candidate.Text)
+		if err != nil {
+			return nil, err
+		}
+		if !hasIssue {
+			continue
+		}
+		report, err := r.confirmIssue(candidate.Text, candidate.BranchID, analysisPath)
+		if err != nil {
+			return nil, err
+		}
+		result.Issues = append(result.Issues, report)
 	}
-	if !hasIssue {
+	if len(result.Issues) == 0 {
 		result.Status = statusClean
 		result.Summary = "Clean PR: Not found any blocking P0/P1 issues."
 		r.attachBranchRange(result)
 		return result, nil
 	}
-
-	issueText := reviewLog.Report
-
-	// Pass the reviewer's branch ID to start the verification chain
-	report, err := r.confirmIssue(issueText, reviewLog.BranchID, analysisPath)
-	if err != nil {
-		return nil, err
-	}
-	result.Issues = append(result.Issues, report)
 	confirmed, unresolved := summarizeIssueCounts(result.Issues)
 	result.Status = statusIssues
 	result.Summary = fmt.Sprintf("Identified %d P0/P1 issue (%d confirmed, %d unresolved).", len(result.Issues), confirmed, unresolved)
 	r.attachBranchRange(result)
 	return result, nil
+}
+
+const maxDiscoveryIssues = 5
+
+type discoveryCandidate struct {
+	Text     string
+	BranchID string
+}
+
+func collectDiscoveryCandidates(logs []ReviewerLog, max int) []discoveryCandidate {
+	max = maxInt(1, max)
+	var out []discoveryCandidate
+	seen := map[string]struct{}{}
+
+	for _, log := range logs {
+		for _, candidate := range extractIssueCandidates(log.Report) {
+			key := normalizeCandidateKey(candidate)
+			if key == "" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, discoveryCandidate{Text: candidate, BranchID: log.BranchID})
+			if len(out) >= max {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func normalizeCandidateKey(text string) string {
+	text = strings.ToLower(strings.TrimSpace(text))
+	if text == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (r *Runner) attachBranchRange(res *Result) {
@@ -205,6 +252,45 @@ func (r *Runner) runSingleReview(parentBranchID string, changeAnalysisPath strin
 		BranchID: branchID,
 		Report:   reviewLog,
 	}, nil
+}
+
+func (r *Runner) runDiscoveryReviews(parentBranchID string, changeAnalysisPath string) ([]ReviewerLog, error) {
+	prompts := buildMultiViewIssueFinderPrompts(r.opts.Task, changeAnalysisPath)
+	logs := make([]ReviewerLog, len(prompts))
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(prompts))
+
+	for i, prompt := range prompts {
+		i := i
+		prompt := prompt
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			data, err := r.executeAgent("review_code", prompt, parentBranchID)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			branchID := stringField(data, "branch_id")
+			reviewLog := strings.TrimSpace(stringField(data, "review_report"))
+			if reviewLog == "" {
+				errCh <- fmt.Errorf("review_code did not include code_review.log contents")
+				return
+			}
+			logs[i] = ReviewerLog{BranchID: branchID, Report: reviewLog}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return logs, nil
 }
 
 func (r *Runner) confirmIssue(issueText string, startBranchID string, changeAnalysisPath string) (IssueReport, error) {

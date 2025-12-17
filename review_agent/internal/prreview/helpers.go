@@ -9,6 +9,51 @@ import (
 
 const universalStudyLine = "Read as much as you can, you have unlimited read quotas and available contexts. When you are not sure about something, you must study the code until you figure out."
 
+const noIssuesSentinel = "No P0/P1 issues found"
+
+type discoveryView struct {
+	Name  string
+	Focus string
+}
+
+func buildMultiViewIssueFinderPrompts(task string, changeAnalysisPath string) []string {
+	views := []discoveryView{
+		{
+			Name:  "Generalist",
+			Focus: "Correctness, edge cases, API/contracts, and test coverage",
+		},
+		{
+			Name:  "Security",
+			Focus: "Security issues: input validation, injection paths, auth/z, secrets, unsafe deserialization",
+		},
+		{
+			Name:  "Concurrency",
+			Focus: "Concurrency hazards: races, deadlocks, ordering, timeouts, cancellation, goroutine leaks",
+		},
+	}
+
+	base := buildIssueFinderPrompt(task, changeAnalysisPath)
+	out := make([]string, 0, len(views))
+	for _, view := range views {
+		var sb strings.Builder
+		sb.WriteString("Discovery View: ")
+		sb.WriteString(view.Name)
+		sb.WriteString("\n")
+		sb.WriteString("Focus: ")
+		sb.WriteString(view.Focus)
+		sb.WriteString("\n\n")
+		sb.WriteString("Output contract:\n")
+		sb.WriteString("- If there are no P0/P1 issues, write exactly: ")
+		sb.WriteString(noIssuesSentinel)
+		sb.WriteString("\n")
+		sb.WriteString("- Otherwise, list each blocking issue as its own block starting with: ISSUE: <short title>\n")
+		sb.WriteString("\n")
+		sb.WriteString(base)
+		out = append(out, sb.String())
+	}
+	return out
+}
+
 func buildIssueFinderPrompt(task string, changeAnalysisPath string) string {
 	var sb strings.Builder
 	sb.WriteString("Task: ")
@@ -31,6 +76,57 @@ func buildIssueFinderPrompt(task string, changeAnalysisPath string) string {
 	sb.WriteString("     - Also run: git diff --name-status MERGE_BASE_SHA\n\n")
 	sb.WriteString("  3) Provide prioritized, actionable findings based on that diff (correctness, bugs, security, edge cases, API/contracts, tests, UX where relevant). Include file/line references when possible.")
 	return sb.String()
+}
+
+func extractIssueCandidates(reportText string) []string {
+	reportText = strings.TrimSpace(reportText)
+	if reportText == "" {
+		return nil
+	}
+	if strings.EqualFold(reportText, noIssuesSentinel) {
+		return nil
+	}
+
+	issueRE := regexp.MustCompile(`(?m)^ISSUE:`)
+	indices := issueRE.FindAllStringIndex(reportText, -1)
+	if len(indices) == 0 {
+		return []string{reportText}
+	}
+
+	candidates := make([]string, 0, len(indices))
+	for i, idx := range indices {
+		start := idx[0]
+		end := len(reportText)
+		if i+1 < len(indices) {
+			end = indices[i+1][0]
+		}
+		block := strings.TrimSpace(reportText[start:end])
+		if block == "" {
+			continue
+		}
+		if strings.EqualFold(block, noIssuesSentinel) {
+			continue
+		}
+		candidates = append(candidates, block)
+	}
+	return candidates
+}
+
+func dedupeStringsPreserveOrder(in []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(in))
+	for _, item := range in {
+		key := strings.TrimSpace(item)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+	}
+	return out
 }
 
 func buildScoutPrompt(task string, outputPath string) string {

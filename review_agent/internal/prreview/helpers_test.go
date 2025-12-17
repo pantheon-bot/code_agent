@@ -208,3 +208,79 @@ func TestExtractTranscriptVerdict(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildMultiViewIssueFinderPromptsIncludesDistinctFocuses(t *testing.T) {
+	task := "https://github.com/org/repo/pull/123"
+	analysisPath := "/workspace/change_analysis.md"
+
+	prompts := buildMultiViewIssueFinderPrompts(task, analysisPath)
+	if len(prompts) != 3 {
+		t.Fatalf("expected 3 prompts, got %d", len(prompts))
+	}
+
+	for i, prompt := range prompts {
+		required := []string{
+			"Discovery View:",
+			"Focus:",
+			"Task: " + task,
+			"Change Analysis at:",
+			"Provide prioritized, actionable findings",
+		}
+		for _, needle := range required {
+			if !strings.Contains(prompt, needle) {
+				t.Fatalf("prompt[%d] missing %q", i, needle)
+			}
+		}
+	}
+
+	if prompts[0] == prompts[1] || prompts[1] == prompts[2] || prompts[0] == prompts[2] {
+		t.Fatalf("expected distinct prompts, got duplicates")
+	}
+}
+
+func TestExtractIssueCandidatesReturnsEmptyForNoIssuesSentinel(t *testing.T) {
+	candidates := extractIssueCandidates("  No P0/P1 issues found  \n")
+	if len(candidates) != 0 {
+		t.Fatalf("expected no candidates for sentinel, got %v", candidates)
+	}
+}
+
+func TestExtractIssueCandidatesSplitsIssueBlocks(t *testing.T) {
+	report := strings.TrimSpace(`ISSUE: first
+Details line 1
+
+ISSUE: second
+Details line 2
+More details
+`)
+
+	candidates := extractIssueCandidates(report)
+	if len(candidates) != 2 {
+		t.Fatalf("expected 2 candidates, got %d: %#v", len(candidates), candidates)
+	}
+	if !strings.Contains(candidates[0], "ISSUE: first") {
+		t.Fatalf("first candidate missing first issue: %q", candidates[0])
+	}
+	if !strings.Contains(candidates[1], "ISSUE: second") {
+		t.Fatalf("second candidate missing second issue: %q", candidates[1])
+	}
+}
+
+func TestExtractIssueCandidatesFallsBackToWholeReportWhenNoMarkers(t *testing.T) {
+	report := "P0: something is wrong\n- details"
+	candidates := extractIssueCandidates(report)
+	if len(candidates) != 1 {
+		t.Fatalf("expected 1 candidate, got %d: %#v", len(candidates), candidates)
+	}
+	if candidates[0] != report {
+		t.Fatalf("expected fallback candidate to equal report; got %q", candidates[0])
+	}
+}
+
+func TestDedupeStringsPreservesOrder(t *testing.T) {
+	in := []string{"a", "b", "a", "c", "b"}
+	out := dedupeStringsPreserveOrder(in)
+	if strings.Join(out, ",") != "a,b,c" {
+		t.Fatalf("expected a,b,c; got %v", out)
+	}
+}
